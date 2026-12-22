@@ -51,6 +51,21 @@ Sync preserves files already present at the destination by default. Pass
 source to be removed. SSH keys or another non-interactive SSH authentication
 method must already be configured.
 
+For a Blackview BL9000 Pro (Android), connect over USB, enable USB debugging,
+approve the computer's authorization prompt on the phone, and get its serial
+from `adb devices`. Then run a one-time copy to shared storage:
+
+```bash
+python3 lan_sync.py adb-sync \
+  --source ./shared \
+  --serial BL9000SERIAL \
+  --destination /sdcard/Download/synthia-sync
+```
+
+This requires Android Platform Tools (`adb`), targets only the specified
+authorized USB device, does not use root, and does not delete destination
+files. The phone must be connected and unlocked to approve the prompt.
+
 ## Synthia mesh router
 
 `synthia_mesh_router.py` probes configured Ollama-compatible nodes and can route
@@ -82,3 +97,41 @@ If a node requires a bearer token, set `SYNTHIA_LOCAL_TOKEN` in the environment.
 Prompts are sent to the selected configured node, so configure only nodes you
 trust. The router does not connect to TheBrain or any router administration
 interface.
+
+## Android chat APK
+
+The `android-chat` project is a non-root Android client for an
+Ollama-compatible Synthia endpoint. It sends a prompt only when the user taps
+Send, accepts only private IPv4 endpoint addresses, and does not store the
+optional bearer token.
+
+Build with Android Studio or Gradle 8.9+, JDK 17, and Android SDK Platform 35:
+
+```bash
+cd android-chat
+gradle assembleDebug
+```
+
+The debug APK is written to
+`app/build/outputs/apk/debug/app-debug.apk`. Install it on the phone with
+`adb install -r app/build/outputs/apk/debug/app-debug.apk`. The target model
+server must be reachable over the phone's private network.
+
+## Sovereign OS DQ upgrades
+
+`sovereign_upgrade.py` supports Ubuntu/Debian-based systems. Inspect the
+currently cached package-upgrade plan without changing installed packages:
+
+```bash
+python3 sovereign_upgrade.py plan
+```
+
+Apply upgrades only after reviewing the plan:
+
+```bash
+sudo python3 sovereign_upgrade.py apply --confirm
+```
+
+The apply operation refreshes package lists, runs a regular `apt-get upgrade`
+with package removals disabled, and checks package consistency afterward. It
+does not run `full-upgrade`, remove unused packages, or reboot the system.

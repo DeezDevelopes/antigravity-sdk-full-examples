@@ -198,6 +198,65 @@ def sync_devices(
     return 1 if failures else 0
 
 
+def adb_sync(
+    source: Path,
+    serial: str,
+    destination: str = "/sdcard/Download/synthia-sync",
+) -> int:
+    if not source.exists():
+        raise ValueError(f"Source directory does not exist: {source}")
+    if not source.is_dir():
+        raise ValueError(f"Source must be a directory: {source}")
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", serial):
+        raise ValueError("ADB serial must identify one USB-connected device")
+    if len(destination) > 256 or not destination.startswith(
+        ("/sdcard/", "/storage/emulated/0/")
+    ):
+        raise ValueError("Destination must be a subdirectory of shared Android storage")
+    path_parts = destination.split("/")[1:]
+    if any(
+        part in ("", ".", "..") or not re.fullmatch(r"[A-Za-z0-9._ -]+", part)
+        for part in path_parts
+    ):
+        raise ValueError("Destination path contains unsupported characters")
+
+    devices_result = subprocess.run(
+        ["adb", "devices"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if devices_result.returncode != 0:
+        raise RuntimeError(f"Could not list ADB devices: {devices_result.stderr.strip()}")
+
+    states = {}
+    for line in devices_result.stdout.splitlines()[1:]:
+        fields = line.split()
+        if len(fields) >= 2:
+            states[fields[0]] = fields[1]
+    if states.get(serial) != "device":
+        state = states.get(serial, "not connected")
+        raise RuntimeError(
+            f"ADB device {serial!r} is {state}; connect it over USB and approve "
+            "the debugging prompt on the phone"
+        )
+
+    result = subprocess.run(
+        [
+            "adb",
+            "-s",
+            serial,
+            "push",
+            str(source.resolve()),
+            destination,
+        ],
+        check=False,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(f"ADB file transfer failed with exit code {result.returncode}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Consent-based local LAN inventory and SSH/rsync synchronization"
@@ -221,6 +280,21 @@ def build_parser() -> argparse.ArgumentParser:
         "--delete",
         action="store_true",
         help="Delete destination files not present in the source (destructive)",
+    )
+
+    adb_parser = subcommands.add_parser(
+        "adb-sync", help="Copy a directory to one authorized Android device over USB"
+    )
+    adb_parser.add_argument("--source", type=Path, required=True)
+    adb_parser.add_argument(
+        "--serial",
+        required=True,
+        help="USB serial shown by 'adb devices' (wireless ADB is not accepted)",
+    )
+    adb_parser.add_argument(
+        "--destination",
+        default="/sdcard/Download/synthia-sync",
+        help="Destination under Android shared storage",
     )
     return parser
 
@@ -247,6 +321,9 @@ def main() -> int:
 
         if args.command == "sync":
             return sync_devices(args.source, args.registry, args.device, args.delete)
+
+        if args.command == "adb-sync":
+            return adb_sync(args.source, args.serial, args.destination)
     except (OSError, RuntimeError, ValueError, json.JSONDecodeError) as error:
         print(f"Error: {error}", file=sys.stderr)
         return 1

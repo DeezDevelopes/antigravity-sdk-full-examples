@@ -1,4 +1,5 @@
 import json
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -185,6 +186,62 @@ class LanSyncTests(unittest.TestCase):
             )
             with self.assertRaisesRegex(ValueError, "no enabled devices"):
                 lan_sync.sync_devices(source, registry, None)
+
+    def test_adb_sync_pushes_only_to_the_selected_authorized_device(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "shared"
+            source.mkdir()
+            with patch("lan_sync.subprocess.run") as run:
+                run.side_effect = [
+                    subprocess.CompletedProcess(
+                        ["adb", "devices"],
+                        0,
+                        stdout="List of devices attached\nBL9000SERIAL\tdevice\n",
+                        stderr="",
+                    ),
+                    subprocess.CompletedProcess(["adb", "push"], 0),
+                ]
+                result = lan_sync.adb_sync(source, "BL9000SERIAL")
+
+            self.assertEqual(result, 0)
+            self.assertEqual(run.call_args_list[1].args[0], [
+                "adb",
+                "-s",
+                "BL9000SERIAL",
+                "push",
+                str(source.resolve()),
+                "/sdcard/Download/synthia-sync",
+            ])
+
+    def test_adb_sync_requires_device_authorization(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "shared"
+            source.mkdir()
+            with patch("lan_sync.subprocess.run") as run:
+                run.return_value = subprocess.CompletedProcess(
+                    ["adb", "devices"],
+                    0,
+                    stdout="List of devices attached\nBL9000SERIAL\tunauthorized\n",
+                    stderr="",
+                )
+                with self.assertRaisesRegex(RuntimeError, "approve"):
+                    lan_sync.adb_sync(source, "BL9000SERIAL")
+            run.assert_called_once()
+
+    def test_adb_sync_rejects_network_serials_and_unsafe_destinations(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "shared"
+            source.mkdir()
+            for serial, destination in (
+                ("192.168.1.20:5555", "/sdcard/Download/synthia-sync"),
+                ("BL9000SERIAL", "/data/local/tmp"),
+                ("BL9000SERIAL", "/sdcard/../data"),
+            ):
+                with self.subTest(serial=serial, destination=destination):
+                    with patch("lan_sync.subprocess.run") as run:
+                        with self.assertRaises(ValueError):
+                            lan_sync.adb_sync(source, serial, destination)
+                        run.assert_not_called()
 
     @patch("lan_sync.subprocess.run")
     def test_discover_only_returns_responsive_hosts(self, run):
