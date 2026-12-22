@@ -1,3 +1,4 @@
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -11,12 +12,25 @@ class LanSyncTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             lan_sync.discover("10.0.0.0/8")
 
+    def test_discover_rejects_ipv6(self):
+        with self.assertRaisesRegex(ValueError, "Only IPv4"):
+            lan_sync.discover("2001:db8::/126")
+
     def test_discovery_registry_is_disabled_by_default(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "devices.json"
             lan_sync.write_discovery_registry(path, "192.168.1.0/24", ["192.168.1.42"])
             registry = lan_sync.read_registry(path)
             self.assertFalse(registry["devices"]["device-192-168-1-42"]["enabled"])
+
+    def test_discovery_registry_rejects_addresses_outside_network(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "devices.json"
+            with self.assertRaisesRegex(ValueError, "outside"):
+                lan_sync.write_discovery_registry(
+                    path, "192.168.1.0/24", ["192.168.2.42"]
+                )
+            self.assertFalse(path.exists())
 
     def test_sync_requires_enablement(self):
         with self.assertRaises(ValueError):
@@ -29,6 +43,25 @@ class LanSyncTests(unittest.TestCase):
                     "enabled": False,
                 },
             )
+
+    def test_sync_rejects_untrusted_remote_fields(self):
+        base_device = {
+            "host": "192.168.1.42",
+            "user": "pi",
+            "remote_dir": "/srv/shared",
+            "enabled": True,
+        }
+        for field, value in (
+            ("user", "pi;touch /tmp/pwned"),
+            ("remote_dir", "/srv/shared;touch"),
+            ("remote_dir", "/srv/../etc"),
+            ("host", "host.example"),
+            ("ssh_port", True),
+        ):
+            device = {**base_device, field: value}
+            with self.subTest(field=field, value=value):
+                with self.assertRaises(ValueError):
+                    lan_sync.validate_sync_device("office-pi", device)
 
     def test_sync_device_accepts_allowlisted_device(self):
         host, user, remote_dir, port = lan_sync.validate_sync_device(
@@ -45,6 +78,62 @@ class LanSyncTests(unittest.TestCase):
             (host, user, remote_dir, port),
             ("192.168.1.42", "pi", "/srv/shared", 2222),
         )
+
+    def test_sync_does_not_delete_destination_by_default(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "source"
+            source.mkdir()
+            registry = root / "devices.json"
+            registry.write_text(
+                json.dumps(
+                    {
+                        "devices": {
+                            "office-pi": {
+                                "host": "192.168.1.42",
+                                "user": "pi",
+                                "remote_dir": "/srv/shared",
+                                "enabled": True,
+                            }
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with patch("lan_sync.subprocess.run") as run:
+                run.return_value.returncode = 0
+                self.assertEqual(lan_sync.sync_devices(source, registry, None), 0)
+            command = run.call_args.args[0]
+            self.assertNotIn("--delete", command)
+            self.assertEqual(command[-2], f"{source.resolve()}/")
+
+    def test_sync_delete_requires_explicit_opt_in(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "source"
+            source.mkdir()
+            registry = root / "devices.json"
+            registry.write_text(
+                json.dumps(
+                    {
+                        "devices": {
+                            "office-pi": {
+                                "host": "192.168.1.42",
+                                "user": "pi",
+                                "remote_dir": "/srv/shared",
+                                "enabled": True,
+                            }
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with patch("lan_sync.subprocess.run") as run:
+                run.return_value.returncode = 0
+                self.assertEqual(
+                    lan_sync.sync_devices(source, registry, None, delete=True), 0
+                )
+            self.assertIn("--delete", run.call_args.args[0])
 
     @patch("lan_sync.subprocess.run")
     def test_discover_only_returns_responsive_hosts(self, run):

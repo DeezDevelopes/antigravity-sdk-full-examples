@@ -3,7 +3,7 @@
 import argparse
 import ipaddress
 import json
-import socket
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -27,17 +27,13 @@ def local_interface_cidrs() -> list[str]:
                     prefix = address.get("prefixlen")
                     if ip and prefix is not None:
                         cidrs.append(str(ipaddress.IPv4Interface(f"{ip}/{prefix}").network))
-    except (FileNotFoundError, subprocess.CalledProcessError, json.JSONDecodeError):
-        pass
+    except FileNotFoundError as error:
+        raise RuntimeError("The 'ip' command is required to detect local networks") from error
+    except subprocess.CalledProcessError as error:
+        raise RuntimeError("Could not read local interface addresses") from error
+    except json.JSONDecodeError as error:
+        raise RuntimeError("The 'ip' command returned invalid JSON") from error
 
-    if cidrs:
-        return sorted(set(cidrs), key=str)
-
-    hostname = socket.gethostname()
-    for address in socket.getaddrinfo(hostname, None, socket.AF_INET):
-        ip = address[4][0]
-        if not ipaddress.IPv4Address(ip).is_loopback:
-            cidrs.append(str(ipaddress.IPv4Interface(f"{ip}/24").network))
     return sorted(set(cidrs), key=str)
 
 
@@ -53,12 +49,20 @@ def ping_host(address: str, timeout_seconds: float = 1.0) -> bool:
 
 def discover(cidr: str, max_hosts: int = 4096) -> list[str]:
     network = ipaddress.ip_network(cidr, strict=False)
-    if network.prefixlen < 16:
-        raise ValueError("Refusing networks larger than /16")
-    hosts = list(network.hosts())
-    if len(hosts) > max_hosts:
+    if not isinstance(network, ipaddress.IPv4Network):
+        raise ValueError("Only IPv4 networks are supported")
+    if max_hosts < 1:
+        raise ValueError("max_hosts must be positive")
+    host_count = network.num_addresses
+    if network.prefixlen < 31:
+        host_count -= 2
+    if host_count > max_hosts:
         raise ValueError(f"Network contains more than {max_hosts} hosts")
-    return [str(address) for address in hosts if ping_host(str(address))]
+    return [
+        str(address)
+        for address in network.hosts()
+        if ping_host(str(address))
+    ]
 
 
 def read_registry(path: Path) -> dict:
@@ -72,13 +76,20 @@ def read_registry(path: Path) -> dict:
 
 
 def write_discovery_registry(path: Path, cidr: str, addresses: Iterable[str]) -> dict:
+    network = ipaddress.ip_network(cidr, strict=False)
+    if not isinstance(network, ipaddress.IPv4Network):
+        raise ValueError("Only IPv4 networks are supported")
     registry = read_registry(path)
     devices = registry["devices"]
     for address in addresses:
-        name = f"device-{address.replace('.', '-')}"
+        ip = ipaddress.ip_address(address)
+        if not isinstance(ip, ipaddress.IPv4Address) or ip not in network:
+            raise ValueError(f"Discovered address {address!r} is outside {network}")
+        name = f"device-{ip}"
+        name = name.replace(".", "-")
         devices.setdefault(
             name,
-            {"host": address, "network": cidr, "enabled": False},
+            {"host": str(ip), "network": str(network), "enabled": False},
         )
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", encoding="utf-8") as handle:
@@ -88,7 +99,9 @@ def write_discovery_registry(path: Path, cidr: str, addresses: Iterable[str]) ->
 
 
 def validate_sync_device(name: str, device: dict) -> tuple[str, str, str, int]:
-    if not device.get("enabled", False):
+    if not isinstance(device, dict):
+        raise ValueError(f"Device '{name}' must be an object")
+    if device.get("enabled") is not True:
         raise ValueError(f"Device '{name}' is disabled")
     host = device.get("host")
     user = device.get("user")
@@ -98,13 +111,30 @@ def validate_sync_device(name: str, device: dict) -> tuple[str, str, str, int]:
         raise ValueError(
             f"Device '{name}' requires host, user, remote_dir, and enabled=true"
         )
-    if not isinstance(port, int) or not 1 <= port <= 65535:
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]*", user):
+        raise ValueError(f"Device '{name}' has an invalid SSH user")
+    if type(port) is not int or not 1 <= port <= 65535:
         raise ValueError(f"Device '{name}' has an invalid SSH port")
-    ipaddress.ip_address(host)
+    try:
+        ipaddress.IPv4Address(host)
+    except ipaddress.AddressValueError as error:
+        raise ValueError(f"Device '{name}' must use an IPv4 address") from error
+    if not remote_dir.startswith("/") or remote_dir == "/":
+        raise ValueError(f"Device '{name}' remote_dir must be a non-root absolute path")
+    path_parts = remote_dir.split("/")[1:]
+    if any(part in ("", ".", "..") for part in path_parts) or not re.fullmatch(
+        r"/[A-Za-z0-9._/-]+", remote_dir
+    ):
+        raise ValueError(f"Device '{name}' remote_dir contains unsupported characters")
     return host, user, remote_dir, port
 
 
-def sync_devices(source: Path, registry_path: Path, only_device: Optional[str]) -> int:
+def sync_devices(
+    source: Path,
+    registry_path: Path,
+    only_device: Optional[str],
+    delete: bool = False,
+) -> int:
     if not source.exists():
         raise ValueError(f"Source directory does not exist: {source}")
     if not source.is_dir():
@@ -122,10 +152,11 @@ def sync_devices(source: Path, registry_path: Path, only_device: Optional[str]) 
         raise ValueError("Registry contains no devices")
 
     failures = 0
+    source_path = str(source.resolve()).rstrip("/") + "/"
     for name, device in selected.items():
         try:
             host, user, remote_dir, port = validate_sync_device(name, device)
-        except (ValueError, ipaddress.AddressValueError) as error:
+        except ValueError as error:
             print(f"Skipping {name}: {error}", file=sys.stderr)
             failures += 1
             continue
@@ -134,12 +165,13 @@ def sync_devices(source: Path, registry_path: Path, only_device: Optional[str]) 
         command = [
             "rsync",
             "-av",
-            "--delete",
             "-e",
             f"ssh -p {port} -o BatchMode=yes -o ConnectTimeout=10",
-            f"{source.rstrip('/')}/",
+            source_path,
             remote,
         ]
+        if delete:
+            command.insert(2, "--delete")
         print(f"Syncing {name} ({remote})")
         result = subprocess.run(command, check=False)
         if result.returncode != 0:
@@ -166,6 +198,11 @@ def build_parser() -> argparse.ArgumentParser:
     sync_parser.add_argument("--source", type=Path, required=True)
     sync_parser.add_argument("--registry", type=Path, required=True)
     sync_parser.add_argument("--device", help="Sync only this named device")
+    sync_parser.add_argument(
+        "--delete",
+        action="store_true",
+        help="Delete destination files not present in the source (destructive)",
+    )
     return parser
 
 
@@ -190,8 +227,8 @@ def main() -> int:
             return 0
 
         if args.command == "sync":
-            return sync_devices(args.source, args.registry, args.device)
-    except (OSError, ValueError, json.JSONDecodeError) as error:
+            return sync_devices(args.source, args.registry, args.device, args.delete)
+    except (OSError, RuntimeError, ValueError, json.JSONDecodeError) as error:
         print(f"Error: {error}", file=sys.stderr)
         return 1
     return 0
