@@ -50,3 +50,35 @@ Sync preserves files already present at the destination by default. Pass
 `--delete` only when you explicitly want destination files absent from the
 source to be removed. SSH keys or another non-interactive SSH authentication
 method must already be configured.
+
+## Synthia mesh router
+
+`synthia_mesh_router.py` probes configured Ollama-compatible nodes and can route
+a prompt to the first node with a `synthia-siq-xyz:*` model. Its JSON
+configuration defaults to `~/synthia-api/synthia_mesh_nodes.json`:
+
+```json
+{
+  "namespace": "local",
+  "nodes": [
+    {
+      "name": "worker-1",
+      "role": "primary",
+      "endpoint": "http://192.168.1.30:11434"
+    }
+  ]
+}
+```
+
+Only `localhost` and private/local IP endpoints are accepted. To probe nodes or
+route a prompt:
+
+```bash
+python3 synthia_mesh_router.py --probe
+python3 synthia_mesh_router.py --prompt "Your prompt"
+```
+
+If a node requires a bearer token, set `SYNTHIA_LOCAL_TOKEN` in the environment.
+Prompts are sent to the selected configured node, so configure only nodes you
+trust. The router does not connect to TheBrain or any router administration
+interface.
