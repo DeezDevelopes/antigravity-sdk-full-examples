@@ -18,6 +18,9 @@ python3 lan_sync.py interfaces
 python3 lan_sync.py discover --cidr 192.168.1.0/24 --registry devices.json
 ```
 
+The selected CIDR must be contained within a network printed by `interfaces`;
+other routed or external networks are rejected.
+
 Discovered devices are written disabled. To authorize a device for sync, edit
 `devices.json` and configure its SSH user and destination path:
 

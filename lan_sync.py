@@ -58,6 +58,18 @@ def discover(cidr: str, max_hosts: int = 4096) -> list[str]:
         host_count -= 2
     if host_count > max_hosts:
         raise ValueError(f"Network contains more than {max_hosts} hosts")
+    local_networks = [
+        ipaddress.ip_network(local_cidr, strict=False)
+        for local_cidr in local_interface_cidrs()
+    ]
+    if not any(
+        isinstance(local_network, ipaddress.IPv4Network)
+        and network.subnet_of(local_network)
+        for local_network in local_networks
+    ):
+        raise ValueError(
+            f"{network} is not within a detected local IPv4 interface network"
+        )
     return [
         str(address)
         for address in network.hosts()
@@ -147,9 +159,16 @@ def sync_devices(
             raise ValueError(f"Unknown device: {only_device}")
         selected = {only_device: devices[only_device]}
     else:
-        selected = devices
-    if not selected:
+        selected = {}
+        for name, device in devices.items():
+            if isinstance(device, dict) and device.get("enabled") is False:
+                print(f"Skipping disabled device '{name}'", file=sys.stderr)
+            else:
+                selected[name] = device
+    if not devices:
         raise ValueError("Registry contains no devices")
+    if not selected:
+        raise ValueError("Registry contains no enabled devices")
 
     failures = 0
     source_path = str(source.resolve()).rstrip("/") + "/"

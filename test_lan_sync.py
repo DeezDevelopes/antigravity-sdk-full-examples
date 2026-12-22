@@ -16,6 +16,14 @@ class LanSyncTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Only IPv4"):
             lan_sync.discover("2001:db8::/126")
 
+    def test_discover_rejects_networks_outside_local_interfaces(self):
+        with patch(
+            "lan_sync.local_interface_cidrs", return_value=["192.168.1.0/24"]
+        ), patch("lan_sync.ping_host") as ping:
+            with self.assertRaisesRegex(ValueError, "not within a detected local"):
+                lan_sync.discover("192.168.2.0/24")
+        ping.assert_not_called()
+
     def test_discovery_registry_is_disabled_by_default(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "devices.json"
@@ -135,10 +143,56 @@ class LanSyncTests(unittest.TestCase):
                 )
             self.assertIn("--delete", run.call_args.args[0])
 
+    def test_sync_all_skips_disabled_devices(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "source"
+            source.mkdir()
+            registry = root / "devices.json"
+            registry.write_text(
+                json.dumps(
+                    {
+                        "devices": {
+                            "office-pi": {
+                                "host": "192.168.1.42",
+                                "user": "pi",
+                                "remote_dir": "/srv/shared",
+                                "enabled": True,
+                            },
+                            "discovered-device": {
+                                "host": "192.168.1.43",
+                                "enabled": False,
+                            },
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with patch("lan_sync.subprocess.run") as run:
+                run.return_value.returncode = 0
+                self.assertEqual(lan_sync.sync_devices(source, registry, None), 0)
+            run.assert_called_once()
+
+    def test_sync_all_rejects_registry_with_no_enabled_devices(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "source"
+            source.mkdir()
+            registry = root / "devices.json"
+            registry.write_text(
+                json.dumps({"devices": {"discovered-device": {"enabled": False}}}),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "no enabled devices"):
+                lan_sync.sync_devices(source, registry, None)
+
     @patch("lan_sync.subprocess.run")
     def test_discover_only_returns_responsive_hosts(self, run):
         run.return_value.returncode = 0
-        addresses = lan_sync.discover("192.0.2.0/30")
+        with patch(
+            "lan_sync.local_interface_cidrs", return_value=["192.0.2.0/24"]
+        ):
+            addresses = lan_sync.discover("192.0.2.0/30")
         self.assertEqual(addresses, ["192.0.2.1", "192.0.2.2"])
 
 
